@@ -223,6 +223,13 @@ export interface GenerateOptionsLike {
   provider: string
   model: string
   sessionId?: string
+  reasoningEffort?: string
+  /** Separate system prompt used by one-shot callers; part of the model-facing prefix. */
+  system?: string
+  /** Tool declarations are part of the model-facing prefix. */
+  tools?: readonly unknown[]
+  /** Session-folded tool history, when present, is part of the model-facing prefix. */
+  toolHistory?: unknown
   /** Host-side bypass purposes; any value opts the stream out of retry pins. */
   purpose?: 'compaction' | 'session-title'
   messages: readonly unknown[]

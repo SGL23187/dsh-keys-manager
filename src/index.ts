@@ -87,6 +87,13 @@ import { signInCapable, signInProvider } from './oauth/providers.js'
 import { SignInCancelledError, runSignIn } from './oauth/signin.js'
 import type { MintedCredential } from './oauth/signin.js'
 import { EXTRA_PROVIDER_MAP, EXTRA_PROVIDERS } from './providers.js'
+import {
+  bestPrefixMatchBytes,
+  buildPrefixSignature,
+  PREFIX_MIN_MATCH_BYTES,
+  rememberPrefixInHistory,
+} from './prefix-affinity.js'
+import type { PrefixHistoryEntry, PrefixSignature } from './prefix-affinity.js'
 import { QuotaCache } from './quota/cache.js'
 import type { QuotaSnapshotView } from './quota/cache.js'
 import type { QuotaFetch } from './quota/fetch.js'
@@ -1247,6 +1254,11 @@ export class KeysManagerService {
   private readonly linkedAttempts = new WeakMap<object, StreamAttempt>()
   private readonly retryBindings = new Map<string, { keyId: string; at: number }>()
   private readonly requestSteps = new Map<string, { turn: number; step: number; at: number }>()
+  /**
+   * Bounded, in-memory exact-byte prompt-prefix checkpoints keyed by `provider\0keyId`.
+   * Raw prompt text is never stored here; see prefix-affinity.ts.
+   */
+  private readonly prefixHistory = new Map<string, PrefixHistoryEntry[]>()
   private attemptSequence = 0
   private readonly switches = new Map<string, { count: number; at: number }>()
   private warnings: string[] = []
@@ -6526,6 +6538,7 @@ export class KeysManagerService {
       await this.removeOAuthGrant(provider, row)
       providerRecord.keys.splice(index, 1)
       this.store.clearBindings((_key, binding) => binding.keyId === row.id)
+      this.forgetPrefixHistory((providerId, keyId) => providerId === provider && keyId === row.id)
       this.store.touch()
       return this.buildState()
     }))
@@ -8469,6 +8482,7 @@ export class KeysManagerService {
       }
       record.keys.splice(index, 1)
       this.store.clearBindings((_key, binding) => binding.keyId === key.id)
+      this.forgetPrefixHistory((providerId, removedKeyId) => providerId === provider && removedKeyId === key.id)
       // Removing the last usable API-key row leaves nothing for a broker
       // reference to resolve; a surviving pool keeps its binding.
       await this.syncBrokerBinding(provider)
@@ -8680,6 +8694,7 @@ export class KeysManagerService {
     this.dropIntentionalRemoval(provider)
     delete this.store.providers[provider]
     this.store.clearBindings(key => key.endsWith(`\u0000${provider}`))
+    this.forgetPrefixHistory(providerId => providerId === provider)
     this.rebuildBrokerMap()
     this.store.touch()
   }
@@ -8704,6 +8719,57 @@ export class KeysManagerService {
     })
   }
 
+  /** Stable in-memory bucket for one key's prompt-prefix sketches. */
+  private prefixBucket(providerId: string, keyId: string): string {
+    return `${providerId}\u0000${keyId}`
+  }
+
+  /** Refresh/add the exact-byte prefix sketch for a key that just served a request. */
+  private rememberPrefix(providerId: string, keyId: string, signature: PrefixSignature, now: number = Date.now()): void {
+    const bucket = this.prefixBucket(providerId, keyId)
+    const history = rememberPrefixInHistory(this.prefixHistory.get(bucket), signature, now)
+    this.prefixHistory.set(bucket, history)
+  }
+
+  /** Drop prefix sketches for a removed key or a released provider. */
+  private forgetPrefixHistory(predicate: (providerId: string, keyId: string) => boolean): void {
+    for (const bucket of [...this.prefixHistory.keys()]) {
+      const separator = bucket.indexOf('\u0000')
+      if (separator < 0) {
+        this.prefixHistory.delete(bucket)
+        continue
+      }
+      if (predicate(bucket.slice(0, separator), bucket.slice(separator + 1))) this.prefixHistory.delete(bucket)
+    }
+  }
+
+  /**
+   * Pick the healthy key with the longest exactly byte-identical prompt prefix.
+   *
+   * Only keys in the best available quota tier compete, so affinity never
+   * overrides an exhausted key. A selected affinity key advances the cursor
+   * past itself, keeping ordinary new contexts rotating through the pool.
+   */
+  private pickPrefixAffinity(provider: ProviderRecord, now: number, probe: PrefixSignature): KeyRecord | undefined {
+    const ranked = rankCandidates(provider, now, keyId => this.quotaWindowsOf(provider.provider, keyId))
+    if (ranked.length === 0) return undefined
+    const bestTier = this.quotaTierOf(provider.provider, ranked[0]!.id, now)
+    let chosen: KeyRecord | undefined
+    let chosenBytes = 0
+    for (const candidate of ranked) {
+      if (this.quotaTierOf(provider.provider, candidate.id, now) !== bestTier) continue
+      const matchedBytes = bestPrefixMatchBytes(this.prefixHistory.get(this.prefixBucket(provider.provider, candidate.id)), probe, now)
+      if (matchedBytes > chosenBytes) {
+        chosen = candidate
+        chosenBytes = matchedBytes
+      }
+    }
+    if (chosen === undefined || chosenBytes < PREFIX_MIN_MATCH_BYTES) return undefined
+    const index = provider.keys.findIndex(candidate => candidate.id === chosen!.id)
+    if (index >= 0) provider.cursor = (index + 1) % provider.keys.length
+    return chosen
+  }
+
   /**
    * Serialize the first selection for a sticky session/provider pair so two
    * concurrent requests cannot advance the cursor and bind different keys.
@@ -8712,15 +8778,16 @@ export class KeysManagerService {
     providerId: string,
     sessionId: string | undefined,
     step?: { turn: number; step: number },
+    prefix?: PrefixSignature,
   ): Promise<KeySelection> {
     if (!this.store.settings.stickySession || sessionId === undefined) {
-      return this.doSelectKey(providerId, sessionId, step)
+      return this.doSelectKey(providerId, sessionId, step, prefix)
     }
     const queueKey = `${sessionId}\u0000${providerId}`
     const previous = this.selectionQueues.get(queueKey) ?? Promise.resolve()
     const next = previous.then(
-      () => this.doSelectKey(providerId, sessionId, step),
-      () => this.doSelectKey(providerId, sessionId, step),
+      () => this.doSelectKey(providerId, sessionId, step, prefix),
+      () => this.doSelectKey(providerId, sessionId, step, prefix),
     )
     const tail = next.then(() => undefined, () => undefined)
     this.selectionQueues.set(queueKey, tail)
@@ -8764,6 +8831,7 @@ export class KeysManagerService {
     providerId: string,
     sessionId: string | undefined,
     step?: { turn: number; step: number },
+    prefix?: PrefixSignature,
   ): Promise<KeySelection> {
     const provider = this.store.provider(providerId)
     if (provider === undefined) return { key: undefined, value: undefined }
@@ -8792,12 +8860,21 @@ export class KeysManagerService {
       }
     }
     let key: KeyRecord | undefined
+    // Sticky bindings intentionally stay session-local. A forked subagent has
+    // its own sessionId but inherits the parent's completed history; it misses
+    // this binding and is routed by pickPrefixAffinity below from the shared
+    // exact bytes. A fresh spawn starts without the parent prefix and therefore
+    // falls through to normal quota-aware round-robin unless its own leading
+    // bytes exactly match an existing history entry.
     if (sessionId !== undefined && this.store.settings.stickySession) {
       const binding = this.store.binding(sessionId, providerId)
       if (binding !== undefined) {
         const bound = provider.keys.find(candidate => candidate.id === binding.keyId)
         if (isSelectable(bound, now) && this.stickyBindingHolds(providerId, provider, bound, now)) key = bound
       }
+    }
+    if (key === undefined && this.store.settings.stickySession && prefix !== undefined) {
+      key = this.pickPrefixAffinity(provider, now, prefix)
     }
     if (key === undefined) key = this.pickRanked(provider, now)
 
@@ -9224,7 +9301,7 @@ export class KeysManagerService {
 
   /** Wrap one managed stream so credential resolution sees this key. */
   private wrapStream(
-    _options: GenerateOptionsLike,
+    options: GenerateOptionsLike,
     next: () => AsyncIterable<StreamChunkLike>,
     providerId: string,
     sessionId: string | undefined,
@@ -9235,6 +9312,7 @@ export class KeysManagerService {
     let store: RequestScope | undefined
     let started = false
     let keyId: string | undefined
+    let prefix: PrefixSignature | undefined
     return {
       [Symbol.asyncIterator](): AsyncIterator<StreamChunkLike> {
         return {
@@ -9265,8 +9343,11 @@ export class KeysManagerService {
               const oauthAccountId = hydrated ? service.oauthOwnerFor(providerId) : null
               let selection: KeySelection = { key: undefined, value: undefined }
               if (hydrated && oauthAccountId === null) {
+                // Exact-byte prefix affinity is only consulted for an unbound/new
+                // context; the selected key's sketch feeds later byte-identical prefixes.
+                prefix = buildPrefixSignature(options)
                 try {
-                  selection = await service.selectKey(providerId, sessionId, step)
+                  selection = await service.selectKey(providerId, sessionId, step, prefix)
                 } catch (error) {
                   service.warn(`key selection failed: ${error instanceof Error ? error.message : String(error)}`)
                 }
@@ -9368,6 +9449,12 @@ export class KeysManagerService {
                 if (sessionId !== undefined && step !== undefined) service.clearRetry(providerId, sessionId, step.turn, step.step)
               } else if (used) {
                 service.recordSuccess(providerId, sessionId, keyId, step)
+                // Learn the prefix only after the key actually completed a
+                // request, so a failing or unauthorized key never attracts
+                // identical-prefix contexts through its sketch history.
+                if (prefix !== undefined && keyId !== undefined && service.store.settings.stickySession) {
+                  service.rememberPrefix(providerId, keyId, prefix, Date.now())
+                }
               } else if (oauthAccountId !== null) {
                 // Codex P2: symmetric to the failure attribution — a request
                 // served by the projected grant succeeded on the owning

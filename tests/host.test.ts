@@ -19925,3 +19925,172 @@ test('an expired transport grant is natively managed on 401, with one read and n
     await h.close()
   }
 })
+
+const HOST_PREFIX_A =
+  '排查线上模型网关 429 告警：请先按服务、密钥别名和上游状态码聚合过去六小时的请求，' +
+  '再对比同一时间窗内的成功率和延迟分位数，最后给出最可能的根因、验证步骤与回滚方案。' +
+  '重点关注 DeepSeek 官方备份线路、Kimi 与 GLM 线路之间的差异，不要修改生产配置。'
+const HOST_PREFIX_B =
+  '请为下面的 TypeScript 函数补全单元测试：输入是带游标的轮询选择器，要求验证空池、冷却跳过、' +
+  '排除已尝试候选以及并发调用时游标只前进一次。使用 node:assert/strict 与 vitest，' +
+  '不要引入新的依赖，也不要访问网络或写入工作区之外的文件。'
+const HOST_PREFIX_C =
+  '请把下面的产品评审记录翻译成英文：用户希望设置页能保存最近使用的模型，切换提供商后保留备注，' +
+  '并且在窄屏上不出现横向滚动条。翻译语气保持简洁、客观，不要添加原文没有的承诺。'
+
+function hostPrompt(text: string): { role: 'user'; content: Array<{ type: 'text'; text: string }> } {
+  return { role: 'user', content: [{ type: 'text', text }] }
+}
+
+async function runManagedStream(
+  h: Harness,
+  sessionId: string,
+  messages: readonly unknown[],
+  options: { model?: string; provider?: string } = {},
+): Promise<void> {
+  const provider = options.provider ?? 'zai-coding-cn'
+  await consume(h.service.streamListener(
+    { provider, model: options.model ?? 'model', sessionId, messages },
+    async function* () {
+      await h.credentials.raw.resolve(h.store.provider(provider)!.brokerRef)
+      yield { type: 'text', text: 'ok' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    } as any,
+  ))
+}
+
+test('prefix affinity steers an unbound context with an identical leading byte prefix while sticky and round-robin still hold', async () => {
+  const h = await harness()
+  try {
+    await h.service.adoptProvider('zai-coding-cn')
+    await h.service.addKey('zai-coding-cn', 'second', 'sk-second')
+    const provider = h.store.provider('zai-coding-cn')!
+    const [first, second] = provider.keys
+
+    // s-a gets first from plain round-robin and teaches first prefix A.
+    await runManagedStream(h, 's-a', [hostPrompt(HOST_PREFIX_A)])
+    assert.equal(h.store.binding('s-a', 'zai-coding-cn')?.keyId, first.id)
+    // s-b gets second and teaches second prefix B.
+    await runManagedStream(h, 's-b', [hostPrompt(HOST_PREFIX_B)])
+    assert.equal(h.store.binding('s-b', 'zai-coding-cn')?.keyId, second.id)
+
+    // The cursor now points at first. A new context whose canonical prompt
+    // shares s-b's exact leading bytes must still go to second through prefix
+    // affinity.
+    const similarToB = `${HOST_PREFIX_B} 另外请补充边界条件。`
+    await runManagedStream(h, 's-c', [hostPrompt(similarToB)])
+    assert.equal(h.store.binding('s-c', 'zai-coding-cn')?.keyId, second.id)
+
+    // A bound context keeps its original key even when its new prompt matches
+    // another key's history.
+    await runManagedStream(h, 's-a', [hostPrompt(`${HOST_PREFIX_B} 换个问题`)])
+    assert.equal(h.store.binding('s-a', 'zai-coding-cn')?.keyId, first.id)
+
+    // An unrelated new context falls back to normal round-robin (first is next).
+    await runManagedStream(h, 's-d', [hostPrompt(HOST_PREFIX_C)])
+    assert.equal(h.store.binding('s-d', 'zai-coding-cn')?.keyId, first.id)
+
+    // Only the compact sketch lives in memory, never the raw prompt text.
+    const sketches = JSON.stringify([...(h.service as any).prefixHistory.entries()])
+    assert.ok(!sketches.includes('429 告警'))
+    assert.ok(!sketches.includes('TypeScript'))
+  } finally {
+    await h.close()
+  }
+})
+
+test('prefix affinity is bounded by model and skipped for paused keys and non-sticky mode', async () => {
+  const h = await harness()
+  try {
+    await h.service.adoptProvider('zai-coding-cn')
+    await h.service.addKey('zai-coding-cn', 'second', 'sk-second')
+    const provider = h.store.provider('zai-coding-cn')!
+    const [first, second] = provider.keys
+
+    await runManagedStream(h, 'model-a-session', [hostPrompt(HOST_PREFIX_A)], { model: 'model-a' })
+    assert.equal(provider.cursor, 1)
+    // Same text but another model: no cross-model affinity, normal RR picks second.
+    await runManagedStream(h, 'model-b-session', [hostPrompt(HOST_PREFIX_A)], { model: 'model-b' })
+    assert.equal(h.store.binding('model-b-session', 'zai-coding-cn')?.keyId, second.id)
+
+    // New context with model-a again matches first and overrides the cursor.
+    await runManagedStream(h, 'model-a-second', [hostPrompt(`${HOST_PREFIX_A} 请补充监控指标。`)], { model: 'model-a' })
+    assert.equal(h.store.binding('model-a-second', 'zai-coding-cn')?.keyId, first.id)
+
+    // When the affinity key is paused, selection falls through to RR/healthy key.
+    await h.service.updateKey('zai-coding-cn', first.id, { enabled: false })
+    await runManagedStream(h, 'model-a-paused', [hostPrompt(`${HOST_PREFIX_A} 再试一次。`)], { model: 'model-a' })
+    assert.equal(h.store.binding('model-a-paused', 'zai-coding-cn')?.keyId, second.id)
+
+    // With sticky sessions off the affinity path is off as well.
+    await h.service.updateKey('zai-coding-cn', first.id, { enabled: true })
+    await h.service.setSettings({ stickySession: false, retryCount: 1 })
+    const before = provider.cursor
+    await runManagedStream(h, 'non-sticky-session', [hostPrompt(HOST_PREFIX_A)], { model: 'model-a' })
+    assert.equal(provider.cursor, (before + 1) % provider.keys.length)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a forked subagent with its own session reuses the parent key by inherited exact bytes while a fresh spawn rotates', async () => {
+  const h = await harness()
+  try {
+    await h.service.adoptProvider('zai-coding-cn')
+    await h.service.addKey('zai-coding-cn', 'second', 'sk-second')
+    const provider = h.store.provider('zai-coding-cn')!
+    const [first, second] = provider.keys
+    const hostSystem = {
+      role: 'system',
+      content: [{ type: 'text', text: 'You are a coding agent working in the same workspace and following the existing conversation.' }],
+    }
+    const parentMessages = [hostSystem, hostPrompt(HOST_PREFIX_A)]
+
+    // Parent session succeeds on first; the cursor now points at second.
+    await runManagedStream(h, 'parent-session', parentMessages)
+    assert.equal(h.store.binding('parent-session', 'zai-coding-cn')?.keyId, first.id)
+    assert.equal(provider.cursor, 1)
+
+    // A forked child has a different session id but inherits the parent's
+    // completed turns before its own task message. Its leading canonical
+    // bytes match the parent's history, so affinity keeps it on first even
+    // though the cursor points at second.
+    const forkMessages = [
+      ...parentMessages,
+      { role: 'assistant', content: [{ type: 'text', text: '我会先检查最近的错误日志和配置。' }] },
+      hostPrompt('继续分析，先给出三条验证步骤。'),
+    ]
+    await runManagedStream(h, 'fork-child-session', forkMessages)
+    assert.notEqual('fork-child-session', 'parent-session')
+    assert.equal(h.store.binding('fork-child-session', 'zai-coding-cn')?.keyId, first.id)
+
+    // Once assigned, the child follows its own session-local sticky binding on
+    // later turns even when its new tail no longer matches the parent prefix.
+    await runManagedStream(h, 'fork-child-session', [
+      ...forkMessages,
+      { role: 'assistant', content: [{ type: 'text', text: '第一步检查网关。' }] },
+      hostPrompt('继续第二步。'),
+    ])
+    assert.equal(h.store.binding('fork-child-session', 'zai-coding-cn')?.keyId, first.id)
+
+    // A fresh spawn has its own system prompt and no inherited parent history;
+    // with an unrelated prefix it falls through to normal round-robin (second).
+    assert.equal(provider.cursor, 1)
+    await runManagedStream(h, 'spawn-child-session', [
+      { role: 'system', content: [{ type: 'text', text: 'You are a spawned worker starting a fresh task context.' }] },
+      hostPrompt(HOST_PREFIX_C),
+    ])
+    assert.equal(h.store.binding('spawn-child-session', 'zai-coding-cn')?.keyId, second.id)
+
+    // Same inherited bytes but a different model cannot share the parent's KV
+    // cache; model-scoped matching leaves the next round-robin slot (second).
+    provider.cursor = 1
+    await runManagedStream(h, 'fork-child-other-model', [
+      ...parentMessages,
+      hostPrompt('同前缀但换了模型。'),
+    ], { model: 'other-model' })
+    assert.equal(h.store.binding('fork-child-other-model', 'zai-coding-cn')?.keyId, second.id)
+  } finally {
+    await h.close()
+  }
+})

@@ -21,6 +21,9 @@ manager.
 - Several keys per provider, each with an alias and a health state.
 - One key pinned to a session, round-robin for new sessions; a failing request
   is retried on its key, then moved to another key.
+- Prefix affinity: a new context whose model-input prefix is **byte-for-byte
+  identical** to a key's recent history is routed to that key (per model;
+  in-memory SHA-256 prefix checkpoints only, never raw prompt text).
 - Exponential cooldown recovery, capped at seven days.
 
 **Accounts and sign-in**
@@ -163,11 +166,14 @@ Providers the vendored pi-ai cannot speak are served by the companion
 | Mechanism | Behaviour |
 |---|---|
 | Sticky session | The first request of a session selects a key and binds it for that session/provider pair. Later requests reuse it. |
+| Prefix affinity | For an unbound session (or one whose binding is unavailable), the request's model input (`system`, `tools`, `toolHistory`, and every message) is deterministically serialized with raw string bytes preserved, then compared with each healthy key's recently served prefixes. There is no whitespace folding, lower-casing, or Unicode normalization. A match requires an exact SHA-256 prefix checkpoint from byte 0 (64, 128, 256, … up to 16,384 bytes); the key with the longest exact matching prefix wins and advances the cursor. Comparison is scoped to the same model, keeps the latest 16 chains per key for up to 7 days, and lives only in memory, so it re-learns after restart. |
 | Round robin | A new session advances the provider cursor and takes the next healthy key. |
 | Retry | A failing request is retried on the same key `retryCount` times. Request-shaped failures such as `CONTEXT_WINDOW_EXCEEDED` and cancellation never cool a key. |
 | Switch | After the retry budget is spent, the failing key is marked cooling, and the session is rebound to another healthy key. When no alternate key exists, the manager delegates to the composition's normal retry/fallback policy. |
 | Cooldown | The first failure cools a key for `baseCooldownMs`. A failure while cooling, or within `recoveryGraceMs` after recovery, doubles the next cooldown; a long healthy gap resets the escalation. The hard cap is seven days. |
 | Recovery | The key is automatically selectable again when its cooldown expires; no manual reset is required. |
+
+**Cross-session and subagents**: exact-prefix affinity does not require the same session. A `fork` subagent gets a new child session but inherits the parent's completed turns with the same leading bytes, so prefix matching routes its first request to the parent's key and binds that child session to it afterward. A `spawn` subagent starts in a fresh empty conversation; without inherited parent bytes it follows normal round-robin. Requests on a different model never match another model's prefix history.
 
 ## Configuration & data
 
